@@ -2,24 +2,249 @@
 import os
 import subprocess
 import shutil
+import yaml
+import hashlib
+import tempfile
+
+def get_project_root():
+    """Get the project root directory (where compose.yaml is located)."""
+    current_dir = os.getcwd()
+    while current_dir != '/':
+        if os.path.exists(os.path.join(current_dir, 'compose.yaml')):
+            return current_dir
+        current_dir = os.path.dirname(current_dir)
+    return os.getcwd()
+
+def get_base_image_from_compose(compose_file_path):
+    """Extract the base image from the dev service in compose.yaml."""
+    with open(compose_file_path, 'r') as file:
+        compose_data = yaml.safe_load(file)
+    
+    services = compose_data.get('services', {})
+    
+    # Check dev service first
+    if 'dev' in services:
+        dev_service = services['dev']
+        if 'image' in dev_service:
+            return dev_service['image']
+        elif 'build' in dev_service:
+            # If using build context, we can't easily derive from it
+            print("WARNING: dev service uses 'build' context, not 'image'. Cannot create derived image.")
+            return None
+    
+    # Fallback to first service with an image
+    for service_name, service_data in services.items():
+        if 'image' in service_data:
+            print(f"No dev service found, using image from '{service_name}' service")
+            return service_data['image']
+    
+    return None
+
+def generate_dev_image_name(project_root, base_image):
+    """Generate a unique dev image name based on project and base image."""
+    project_name = os.path.basename(project_root)
+    
+    # Create a short hash of the base image to handle version changes
+    base_hash = hashlib.md5(base_image.encode()).hexdigest()[:8]
+    
+    return f"local/{project_name}-nvim-dev:{base_hash}"
+
+def check_dev_image_exists(image_name):
+    """Check if the dev image already exists locally."""
+    result = subprocess.run([
+        "podman", "images", "--format", "{{.Repository}}:{{.Tag}}", image_name
+    ], capture_output=True, text=True, check=False)
+    
+    return image_name in result.stdout
+
+def create_dockerfile_content(base_image):
+    """Generate Dockerfile content for the dev image."""
+    dockerfile_content = f'''# Auto-generated Dockerfile for Neovim development
+FROM {base_image}
+
+# Install development tools in one efficient layer
+RUN dnf install -y \\
+    --setopt=deltarpm=false \\
+    --setopt=install_weak_deps=false \\
+    --setopt=fastestmirror=true \\
+    clang-tools-extra \\
+    llvm \\
+    xclip \\
+    cmake \\
+    git 
+
+# Pre-create neovim directories
+RUN mkdir -p /root/.config/nvim/lua/lsp \\
+             /root/.local/share/nvim \\
+             /root/.local/state/nvim \\
+             /root/.cache/nvim
+
+# Create marker file to indicate this is a dev-ready container
+RUN touch /tmp/.nvim_dev_ready
+
+# Keep same working directory as base
+WORKDIR /workdir
+'''
+    return dockerfile_content
+
+def build_dev_image(project_root, base_image, dev_image_name):
+    """Build the dev image with LSP tools pre-installed."""
+    print(f"Building development image: {dev_image_name}")
+    print(f"Base image: {base_image}")
+    
+    # Create temporary Dockerfile
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.Dockerfile', delete=False) as f:
+        dockerfile_content = create_dockerfile_content(base_image)
+        f.write(dockerfile_content)
+        dockerfile_path = f.name
+    
+    try:
+        # Build the image
+        subprocess.run([
+            "podman", "build",
+            "-f", dockerfile_path,
+            "-t", dev_image_name,
+            project_root  # Use project root as build context
+        ], check=True, cwd=project_root)
+        
+        print(f"✅ Successfully built dev image: {dev_image_name}")
+        return True
+        
+    except subprocess.CalledProcessError as e:
+        print(f"❌ Failed to build dev image: {e}")
+        return False
+    finally:
+        # Clean up temporary Dockerfile
+        os.unlink(dockerfile_path)
+
+def update_compose_for_nvim_service(compose_file_path, dev_image_name):
+    """Update compose file to use the dev image for nvim service."""
+    with open(compose_file_path, 'r') as file:
+        compose_data = yaml.safe_load(file)
+    
+    services = compose_data.get('services', {})
+    
+    # If nvim service exists, update its image
+    if 'nvim' in services:
+        services['nvim']['image'] = dev_image_name
+        print(f"Updated nvim service to use image: {dev_image_name}")
+    
+    # Write back to compose file
+    with open(compose_file_path, 'w') as file:
+        yaml.dump(compose_data, file, default_flow_style=False, sort_keys=False)
+    
+    return True
+
+def check_package_installed(container_name, package_name):
+    """Check if a package is already installed in the container."""
+    result = subprocess.run([
+        "podman", "exec", container_name,
+        "rpm", "-q", package_name
+    ], capture_output=True, text=True, check=False)
+    return result.returncode == 0
+
+def install_packages_if_needed(container_name, packages):
+    """Install packages only if they're not already installed."""
+    missing_packages = []
+    
+    print("Checking which packages need to be installed...")
+    for package in packages:
+        if not check_package_installed(container_name, package):
+            missing_packages.append(package)
+            print(f"  {package}: MISSING")
+        else:
+            print(f"  {package}: ALREADY INSTALLED")
+    
+    if missing_packages:
+        print(f"Installing missing packages: {', '.join(missing_packages)}")
+        subprocess.run([
+            "podman", "exec", container_name,
+            "dnf", "install", "-y",
+            "--setopt=deltarpm=false",
+            "--setopt=install_weak_deps=false", 
+            "--setopt=fastestmirror=true"
+        ] + missing_packages, check=True)
+        print("Package installation complete!")
+    else:
+        print("All required packages are already installed!")
+
+def ensure_dev_image(project_root, compose_file_path):
+    """Ensure a dev image exists for this project, creating it if necessary."""
+    print("🔍 Checking for project-specific dev image...")
+    
+    # Get base image from compose file
+    base_image = get_base_image_from_compose(compose_file_path)
+    if not base_image:
+        print("❌ Could not determine base image from compose file")
+        return None
+    
+    # Generate dev image name
+    dev_image_name = generate_dev_image_name(project_root, base_image)
+    
+    # Check if dev image already exists
+    if check_dev_image_exists(dev_image_name):
+        print(f"✅ Found existing dev image: {dev_image_name}")
+        return dev_image_name
+    
+    # Build the dev image
+    print(f"🔨 Building new dev image for this project...")
+    if build_dev_image(project_root, base_image, dev_image_name):
+        return dev_image_name
+    else:
+        print("❌ Failed to build dev image, falling back to base image")
+        return None
 
 def setup_clangd_lsp(container_name, neovim_config_dir="/root/.config/nvim", project_root_dir="/workdir"):
     """
     Set up clangd LSP for C/C++ autocompletion in a RHEL 8 container.
-    
-    Args:
-        container_name (str): Name of the running container
-        neovim_config_dir (str): Path to Neovim configuration directory inside the container
-        project_root_dir (str): Path to the project root directory inside the container
+    Now with automatic dev image creation and caching.
     """
     print("Setting up clangd LSP in container...")
     
-    # Step 1: Install clangd
-    print("Installing clangd and related packages...")
-    subprocess.run([
+    # Get project root and ensure dev image exists
+    project_root = get_project_root()
+    compose_file_path = os.path.join(project_root, 'compose.yaml')
+    
+    # Try to create/use dev image
+    dev_image_name = ensure_dev_image(project_root, compose_file_path)
+    
+    # Check if this is a pre-built dev container
+    dev_ready_check = subprocess.run([
         "podman", "exec", container_name,
-        "dnf", "install", "-y", "clang-tools-extra", "llvm", "xclip"
-    ], check=True)
+        "test", "-f", "/tmp/.nvim_dev_ready"
+    ], check=False)
+    
+    if dev_ready_check.returncode == 0:
+        print("✅ Using pre-built development container - packages already installed!")
+    else:
+        print("Installing packages in container...")
+        # Install required packages
+        required_packages = ["clang-tools-extra", "llvm", "xclip"]
+        install_packages_if_needed(container_name, required_packages)
+        
+        # Optional: Install build tools if not present and needed
+        optional_packages = []
+        
+        # Check if we need CMake (if CMakeLists.txt exists)
+        cmake_needed = subprocess.run([
+            "podman", "exec", container_name,
+            "test", "-f", f"{project_root_dir}/CMakeLists.txt"
+        ], check=False).returncode == 0
+        
+        # Check if we need Bear (if Makefile exists but no CMakeLists.txt)
+        bear_needed = (not cmake_needed and 
+                      subprocess.run([
+                          "podman", "exec", container_name,
+                          "test", "-f", f"{project_root_dir}/Makefile"
+                      ], check=False).returncode == 0)
+        
+        if cmake_needed and not check_package_installed(container_name, "cmake"):
+            optional_packages.append("cmake")
+        if bear_needed and not check_package_installed(container_name, "bear"):
+            optional_packages.append("bear")
+        
+        if optional_packages:
+            install_packages_if_needed(container_name, optional_packages)
     
     # Step 2: Configure Neovim's LSP settings for clangd
     print("Configuring Neovim to use clangd...")
@@ -65,14 +290,12 @@ lspconfig.clangd.setup{
     os.remove(temp_clangd_lua)
     
     # Update init.lua to load clangd LSP config if needed
-    # First, check if init.lua exists
     result = subprocess.run([
         "podman", "exec", container_name,
         "test", "-f", f"{neovim_config_dir}/init.lua"
     ], check=False)
     
     if result.returncode == 0:
-        # Use a here-document approach which is more reliable
         subprocess.run([
             "podman", "exec", container_name,
             "bash", "-c", f"""
@@ -87,7 +310,6 @@ EOF
         ], check=True)
     
     # Step 3: Generate compile_commands.json if not present
-    # Check if compile_commands.json exists in project root
     result = subprocess.run([
         "podman", "exec", container_name,
         "test", "-f", f"{project_root_dir}/compile_commands.json"
@@ -202,11 +424,10 @@ EOF
 
                 # Copy compile_commands.json to project root
                 print("Linking compile_commands.json to project root...")
-                find_result = subprocess.run([
+                subprocess.run([
                     "podman", "exec", "-w", project_root_dir, container_name,
                     "bash", "-c", "ln -sf $(find . -name 'compile_commands.json' | head -1) ./compile_commands.json"
                 ], check=True)
-                print("yup: ", find_result)
                 print("Successfully generated compile_commands.json using CMake")
             except subprocess.CalledProcessError:
                 print("WARNING: Failed to generate compile_commands.json with CMake")
@@ -216,14 +437,8 @@ EOF
             "podman", "exec", container_name,
             "test", "-f", f"{project_root_dir}/Makefile"
         ], check=False).returncode == 0:
-            print("Make project detected, installing and using Bear to generate compile_commands.json...")
-            # Install Bear
+            print("Make project detected, using Bear to generate compile_commands.json...")
             try:
-                subprocess.run([
-                    "podman", "exec", container_name,
-                    "dnf", "install", "-y", "bear"
-                ], check=True)
-                
                 # Run Bear
                 subprocess.run([
                     "podman", "exec", "-w", project_root_dir, container_name,
@@ -282,6 +497,15 @@ Index:
     os.remove(temp_clangd_config)
     
     print("clangd LSP setup complete!")
+    
+    # If we created a dev image, suggest using it for the nvim service
+    if dev_image_name:
+        print(f"\n💡 TIP: For faster future startups, consider updating your compose.yaml")
+        print(f"nvim service to use the dev image: {dev_image_name}")
+        
+        # Optionally auto-update the compose file
+        # update_compose_for_nvim_service(compose_file_path, dev_image_name)
+    
     return True
 
 def verify_lsp_setup(container_name, neovim_config_dir="/root/.config/nvim", project_root_dir="/workdir"):
@@ -352,3 +576,4 @@ def verify_lsp_setup(container_name, neovim_config_dir="/root/.config/nvim", pro
     print("  - Code completion: should show suggestions as you type")
     
     return True
+

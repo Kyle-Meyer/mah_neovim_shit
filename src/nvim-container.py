@@ -6,7 +6,7 @@ import yaml
 import time
 import json
 import sys
-from setup_lsp import setup_clangd_lsp
+from setup_lsp import setup_clangd_lsp, ensure_dev_image, update_compose_for_nvim_service
 
 def find_container_name(compose_file_path):
     """Find the container name, always prioritizing 'nvim' service if it exists, then 'dev'."""
@@ -199,8 +199,9 @@ def extract_appimage_if_needed(appimage_path, extract_base_dir="/storage/kyle.me
         print(f"Error extracting AppImage: {e}")
         return None
 
-def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_config, extract_base_dir="/storage/kyle.meyer/releases"):
-    """Modify the compose file to include Neovim-related mounts."""
+
+def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_config, extract_base_dir="/storage/kyle.meyer/releases", use_dev_image=True):
+    """Modify the compose file to include Neovim-related mounts and optionally use dev image."""
     with open(compose_file_path, 'r') as file:
         compose_data = yaml.safe_load(file)
     
@@ -211,6 +212,19 @@ def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_conf
     extracted_dir = extract_appimage_if_needed(appimage_path, extract_base_dir)
     if not extracted_dir:
         raise Exception("Failed to extract AppImage")
+    
+    # Check if we should create/use a dev image for nvim service
+    if use_dev_image:
+        project_root = os.path.dirname(os.path.abspath(compose_file_path))
+        dev_image_name = ensure_dev_image(project_root, compose_file_path)
+        
+        if dev_image_name:
+            print(f"🚀 Using optimized dev image: {dev_image_name}")
+            # Update nvim service to use the dev image if it exists
+            services = compose_data.get('services', {})
+            if 'nvim' in services:
+                services['nvim']['image'] = dev_image_name
+                print(f"Updated nvim service to use dev image")
     
     # Define the mounts we want to add
     nvim_mounts = [
@@ -260,8 +274,9 @@ def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_conf
     with open(compose_file_path, 'w') as file:
         yaml.dump(compose_data, file, default_flow_style=False, sort_keys=False)
     
-    print("Modified compose file with Neovim mounts.")
+    print("Modified compose file with Neovim mounts and dev image.")
     return True
+
 
 def setup_nvim_in_container(container_name, setup_lsp=False, project_dir="/workdir"):
     """Basic setup for Neovim in the container (mainly LSP if requested)."""
@@ -315,6 +330,52 @@ exec /opt/nvim/AppRun "$@"
     
     return True
 
+def cleanup_dev_images(project_root=None, all_projects=False):
+    """Clean up development images to save disk space."""
+    if all_projects:
+        print("🧹 Cleaning up all nvim development images...")
+        # List all images with the local/project-nvim-dev pattern
+        result = subprocess.run([
+            "podman", "images", "--format", "{{.Repository}}:{{.Tag}}", 
+            "--filter", "reference=local/*-nvim-dev:*"
+        ], capture_output=True, text=True, check=False)
+        
+        if result.stdout.strip():
+            images = result.stdout.strip().split('\n')
+            for image in images:
+                if image:
+                    print(f"Removing {image}...")
+                    subprocess.run(["podman", "rmi", image], check=False)
+            print(f"Cleaned up {len(images)} development images")
+        else:
+            print("No development images found to clean up")
+    
+    elif project_root:
+        # Clean up dev images for specific project
+        compose_file_path = os.path.join(project_root, 'compose.yaml')
+        if os.path.exists(compose_file_path):
+            from setup_lsp import get_base_image_from_compose, generate_dev_image_name
+            
+            base_image = get_base_image_from_compose(compose_file_path)
+            if base_image:
+                dev_image_name = generate_dev_image_name(project_root, base_image)
+                print(f"🧹 Cleaning up dev image for current project: {dev_image_name}")
+                subprocess.run(["podman", "rmi", dev_image_name], check=False)
+                print("Project dev image cleaned up")
+
+def list_dev_images():
+    """List all cached development images."""
+    print("📋 Cached development images:")
+    result = subprocess.run([
+        "podman", "images", "--format", "table {{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.Created}}", 
+        "--filter", "reference=local/*-nvim-dev:*"
+    ], capture_output=True, text=True, check=False)
+    
+    if result.stdout.strip():
+        print(result.stdout)
+    else:
+        print("No cached development images found")
+
 def main():
     parser = argparse.ArgumentParser(description="Start a container with Neovim mounted and run it")
     parser.add_argument("--compose-file", default="compose.yaml", help="Path to the compose.yaml file")
@@ -330,7 +391,28 @@ def main():
     parser.add_argument("--restore-backup", action="store_true", help="Restore the original compose file from backup and exit")
     parser.add_argument("--service", default="nvim", help="Service name to target (default: nvim, fallback: dev)")
     
+    # New dev image related options
+    parser.add_argument("--no-dev-image", action="store_true", help="Don't create or use development image, use base image only")
+    parser.add_argument("--force-rebuild-dev-image", action="store_true", help="Force rebuild of development image even if it exists")
+    parser.add_argument("--cleanup-dev-images", action="store_true", help="Clean up development images for current project")
+    parser.add_argument("--cleanup-all-dev-images", action="store_true", help="Clean up all development images")
+    parser.add_argument("--list-dev-images", action="store_true", help="List all cached development images")
+    
     args = parser.parse_args()
+    
+    # Handle cleanup options
+    if args.cleanup_all_dev_images:
+        cleanup_dev_images(all_projects=True)
+        return 0
+        
+    if args.cleanup_dev_images:
+        project_root = os.path.dirname(os.path.abspath(args.compose_file))
+        cleanup_dev_images(project_root=project_root)
+        return 0
+        
+    if args.list_dev_images:
+        list_dev_images()
+        return 0
     
     # Handle restore backup option
     if args.restore_backup:
@@ -350,6 +432,17 @@ def main():
     if not os.path.exists(args.appimage):
         print(f"Error: AppImage not found at {args.appimage}")
         return 1
+    
+    # Force rebuild dev image if requested
+    if args.force_rebuild_dev_image and not args.no_dev_image:
+        project_root = os.path.dirname(os.path.abspath(args.compose_file))
+        from setup_lsp import get_base_image_from_compose, generate_dev_image_name
+        
+        base_image = get_base_image_from_compose(args.compose_file)
+        if base_image:
+            dev_image_name = generate_dev_image_name(project_root, base_image)
+            print(f"🔄 Force rebuilding dev image: {dev_image_name}")
+            subprocess.run(["podman", "rmi", dev_image_name], check=False)
     
     # Create backup and add nvim service if it doesn't exist
     print("Checking for nvim service in compose file...")
@@ -375,7 +468,14 @@ def main():
     
     # Modify compose file to include Neovim mounts (unless disabled)
     if not args.no_modify_compose:
-        modify_compose_for_nvim_mounts(args.compose_file, args.appimage, args.nvchad_config, args.extract_dir)
+        use_dev_image = not args.no_dev_image
+        modify_compose_for_nvim_mounts(
+            args.compose_file, 
+            args.appimage, 
+            args.nvchad_config, 
+            args.extract_dir,
+            use_dev_image=use_dev_image
+        )
     
     # Check if container is already running
     container_was_running = is_container_running(container_name)
@@ -384,7 +484,7 @@ def main():
         print(f"Container {container_name} is already running.")
         if not args.no_modify_compose:
             print("Note: Compose file was modified but container is already running.")
-            print("You may need to restart the container for mounts to take effect:")
+            print("You may need to restart the container for changes to take effect:")
             print(f"  podman-compose -f {args.compose_file} down {target_service} && podman-compose -f {args.compose_file} up -d {target_service}")
     else:
         # Start the target service using podman-compose
@@ -411,11 +511,29 @@ def main():
         print(f"Run 'podman exec -it {container_name} /tmp/nvim' to use Neovim.")
         print(f"Or run 'podman exec -it {container_name} /opt/nvim/AppRun' for direct access.")
         print(f"To restore the original compose file, run: {sys.argv[0]} --restore-backup")
+        
+        # Show dev image info if using one
+        if not args.no_dev_image:
+            project_root = os.path.dirname(os.path.abspath(args.compose_file))
+            from setup_lsp import get_base_image_from_compose, generate_dev_image_name, check_dev_image_exists
+            
+            base_image = get_base_image_from_compose(args.compose_file)
+            if base_image:
+                dev_image_name = generate_dev_image_name(project_root, base_image)
+                if check_dev_image_exists(dev_image_name):
+                    print(f"💡 Using cached dev image: {dev_image_name}")
+                    print(f"To clean up dev images, run: {sys.argv[0]} --cleanup-dev-images")
+        
         return 0
     
     # Exec into the container using the wrapper script
     print(f"Executing into container {container_name}...")
     print(f"To restore the original compose file later, run: {sys.argv[0]} --restore-backup")
+    
+    # Show helpful info about dev images
+    if not args.no_dev_image:
+        print(f"💡 To manage dev images, use --list-dev-images, --cleanup-dev-images, or --cleanup-all-dev-images")
+    
     os.execvp("podman", ["podman", "exec", "-it", container_name, "/tmp/nvim"])
     
     return 0
