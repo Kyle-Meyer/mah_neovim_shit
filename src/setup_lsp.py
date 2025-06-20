@@ -16,7 +16,7 @@ def get_project_root():
     return os.getcwd()
 
 def get_base_image_from_compose(compose_file_path):
-    """Extract the base image from the dev service in compose.yaml."""
+    """Extract the base image from the dev service in compose.yaml, handling build contexts."""
     with open(compose_file_path, 'r') as file:
         compose_data = yaml.safe_load(file)
     
@@ -25,12 +25,43 @@ def get_base_image_from_compose(compose_file_path):
     # Check dev service first
     if 'dev' in services:
         dev_service = services['dev']
+        
+        # Case 1: Service uses a pre-built image
         if 'image' in dev_service:
             return dev_service['image']
+        
+        # Case 2: Service uses build context
         elif 'build' in dev_service:
-            # If using build context, we can't easily derive from it
-            print("WARNING: dev service uses 'build' context, not 'image'. Cannot create derived image.")
-            return None
+            build_config = dev_service['build']
+            
+            # Get dockerfile path and target
+            target = None
+            if isinstance(build_config, str):
+                # Simple build context
+                dockerfile_path = os.path.join(os.path.dirname(compose_file_path), build_config, 'Dockerfile')
+            elif isinstance(build_config, dict):
+                # Complex build configuration
+                context = build_config.get('context', '.')
+                dockerfile = build_config.get('dockerfile', 'Dockerfile')
+                target = build_config.get('target')  # Get target if specified
+                
+                # Handle relative paths
+                if not os.path.isabs(context):
+                    context = os.path.join(os.path.dirname(compose_file_path), context)
+                
+                dockerfile_path = os.path.join(context, dockerfile)
+            else:
+                print("WARNING: Unsupported build configuration format")
+                return None
+            
+            # Try to extract base image from Dockerfile
+            base_image = extract_base_image_from_dockerfile(dockerfile_path, target)
+            if base_image:
+                print(f"Found base image '{base_image}' from Dockerfile: {dockerfile_path}")
+                return base_image
+            else:
+                print(f"WARNING: Could not extract base image from Dockerfile: {dockerfile_path}")
+                return None
     
     # Fallback to first service with an image
     for service_name, service_data in services.items():
@@ -40,12 +71,152 @@ def get_base_image_from_compose(compose_file_path):
     
     return None
 
+def parse_dockerfile_stages(dockerfile_path):
+    """Parse a Dockerfile and extract all FROM statements with their stage names and base images."""
+    if not os.path.exists(dockerfile_path):
+        print(f"Dockerfile not found at: {dockerfile_path}")
+        return []
+    
+    try:
+        with open(dockerfile_path, 'r') as f:
+            lines = f.readlines()
+        
+        stages = []
+        
+        # Look for FROM statements
+        for line_num, line in enumerate(lines, 1):
+            line = line.strip()
+            
+            # Skip comments and empty lines
+            if not line or line.startswith('#'):
+                continue
+            
+            # Look for FROM statements
+            if line.upper().startswith('FROM '):
+                parts = line.split()
+                if len(parts) >= 2:
+                    base_image = parts[1]
+                    stage_name = None
+                    
+                    # Check if this is a multi-stage build with AS clause
+                    if len(parts) >= 4 and parts[2].upper() == 'AS':
+                        stage_name = parts[3]
+                    
+                    # Skip if this is referencing a previous stage (not a real image)
+                    if not any(c in base_image for c in [':', '/', '.']) and base_image.islower():
+                        # This looks like a stage reference, not a real image
+                        continue
+                    
+                    stages.append({
+                        'line_number': line_num,
+                        'base_image': base_image,
+                        'stage_name': stage_name,
+                        'full_line': line
+                    })
+        
+        return stages
+        
+    except Exception as e:
+        print(f"Error reading Dockerfile {dockerfile_path}: {e}")
+        return []
+
+def prompt_user_for_stage_selection(stages):
+    """Prompt user to select which stage they want to use as the base."""
+    print("\n" + "="*60)
+    print("MULTI-STAGE DOCKERFILE DETECTED")
+    print("="*60)
+    print("Multiple FROM statements found. Please select which stage to use as the base:")
+    print()
+    
+    # Display options
+    for i, stage in enumerate(stages, 1):
+        stage_info = f"Stage {i}: {stage['base_image']}"
+        if stage['stage_name']:
+            stage_info += f" (named: {stage['stage_name']})"
+        stage_info += f" [line {stage['line_number']}]"
+        print(f"  {i}. {stage_info}")
+    
+    print(f"  {len(stages) + 1}. Use final stage (default)")
+    print()
+    
+    while True:
+        try:
+            choice = input(f"Enter your choice (1-{len(stages) + 1}) [default: {len(stages) + 1}]: ").strip()
+            
+            # Default to final stage if empty input
+            if not choice:
+                choice = str(len(stages) + 1)
+            
+            choice_num = int(choice)
+            
+            if 1 <= choice_num <= len(stages):
+                selected_stage = stages[choice_num - 1]
+                print(f"\nSelected: {selected_stage['base_image']}")
+                if selected_stage['stage_name']:
+                    print(f"Stage name: {selected_stage['stage_name']}")
+                return selected_stage['base_image']
+            elif choice_num == len(stages) + 1:
+                # Use final stage
+                final_stage = stages[-1]
+                print(f"\nUsing final stage: {final_stage['base_image']}")
+                if final_stage['stage_name']:
+                    print(f"Stage name: {final_stage['stage_name']}")
+                return final_stage['base_image']
+            else:
+                print(f"Invalid choice. Please enter a number between 1 and {len(stages) + 1}")
+                
+        except ValueError:
+            print("Invalid input. Please enter a number.")
+        except KeyboardInterrupt:
+            print("\nOperation cancelled by user.")
+            return None
+
+def extract_base_image_from_dockerfile(dockerfile_path, target_stage=None):
+    """Extract the base image (FROM statement) from a Dockerfile, with user selection for multi-stage builds."""
+    stages = parse_dockerfile_stages(dockerfile_path)
+    
+    if not stages:
+        print(f"No suitable FROM statements found in {dockerfile_path}")
+        return None
+    
+    # If only one stage, use it
+    if len(stages) == 1:
+        stage = stages[0]
+        print(f"Found single stage: {stage['base_image']}")
+        if stage['stage_name']:
+            print(f"Stage name: {stage['stage_name']}")
+        return stage['base_image']
+    
+    # If a specific target stage was specified in compose.yaml, use that
+    if target_stage:
+        for stage in stages:
+            if stage['stage_name'] == target_stage:
+                print(f"Using specified target stage '{target_stage}': {stage['base_image']}")
+                return stage['base_image']
+        
+        print(f"WARNING: Target stage '{target_stage}' not found in Dockerfile")
+        print("Available stages:")
+        for stage in stages:
+            if stage['stage_name']:
+                print(f"  - {stage['stage_name']}")
+        print("Falling back to user selection...")
+    
+    # Multiple stages found - prompt user for selection
+    return prompt_user_for_stage_selection(stages)
+
 def generate_dev_image_name(project_root, base_image):
     """Generate a unique dev image name based on project and base image."""
     project_name = os.path.basename(project_root)
     
     # Create a short hash of the base image to handle version changes
-    base_hash = hashlib.md5(base_image.encode()).hexdigest()[:8]
+    # Also include dockerfile path in hash if it's a local build
+    hash_input = base_image
+    
+    # If base_image looks like a local build result, include project info
+    if ':' not in base_image or base_image.startswith('localhost/'):
+        hash_input = f"{project_name}:{base_image}"
+    
+    base_hash = hashlib.md5(hash_input.encode()).hexdigest()[:8]
     
     return f"local/{project_name}-nvim-dev:{base_hash}"
 
@@ -193,6 +364,134 @@ def ensure_dev_image(project_root, compose_file_path):
     else:
         print("❌ Failed to build dev image, falling back to base image")
         return None
+
+def ensure_dev_image_with_stage_selection(project_root, compose_file_path, force_stage_selection=False):
+    """
+    Ensure a dev image exists for this project with optional stage selection.
+    This version includes the enhanced stage selection functionality.
+    """
+    print("🔍 Checking for project-specific dev image...")
+    
+    # Get base image from compose file, with possible stage selection
+    base_image = get_base_image_from_compose_with_selection(compose_file_path, force_stage_selection)
+    if not base_image:
+        print("❌ Could not determine base image from compose file")
+        return None
+    
+    # Generate dev image name
+    dev_image_name = generate_dev_image_name(project_root, base_image)
+    
+    # Check if dev image already exists
+    if check_dev_image_exists(dev_image_name):
+        print(f"✅ Found existing dev image: {dev_image_name}")
+        return dev_image_name
+    
+    # Build the dev image
+    print(f"🔨 Building new dev image for this project...")
+    if build_dev_image(project_root, base_image, dev_image_name):
+        return dev_image_name
+    else:
+        print("❌ Failed to build dev image, falling back to base image")
+        return None
+
+def get_base_image_from_compose_with_selection(compose_file_path, force_stage_selection=False):
+    """
+    Enhanced version of get_base_image_from_compose that supports stage selection.
+    """
+    with open(compose_file_path, 'r') as file:
+        compose_data = yaml.safe_load(file)
+    
+    services = compose_data.get('services', {})
+    
+    # Check dev service first
+    if 'dev' in services:
+        dev_service = services['dev']
+        
+        # Case 1: Service uses a pre-built image
+        if 'image' in dev_service:
+            return dev_service['image']
+        
+        # Case 2: Service uses build context
+        elif 'build' in dev_service:
+            build_config = dev_service['build']
+            
+            # Get dockerfile path and target
+            target = None
+            if isinstance(build_config, str):
+                # Simple build context
+                dockerfile_path = os.path.join(os.path.dirname(compose_file_path), build_config, 'Dockerfile')
+            elif isinstance(build_config, dict):
+                # Complex build configuration
+                context = build_config.get('context', '.')
+                dockerfile = build_config.get('dockerfile', 'Dockerfile')
+                target = build_config.get('target')  # Get target if specified
+                
+                # Handle relative paths
+                if not os.path.isabs(context):
+                    context = os.path.join(os.path.dirname(compose_file_path), context)
+                
+                dockerfile_path = os.path.join(context, dockerfile)
+            else:
+                print("WARNING: Unsupported build configuration format")
+                return None
+            
+            # Try to extract base image from Dockerfile with potential stage selection
+            base_image = extract_base_image_from_dockerfile_with_selection(
+                dockerfile_path, target, force_stage_selection
+            )
+            if base_image:
+                print(f"Found base image '{base_image}' from Dockerfile: {dockerfile_path}")
+                return base_image
+            else:
+                print(f"WARNING: Could not extract base image from Dockerfile: {dockerfile_path}")
+                return None
+    
+    # Fallback to first service with an image
+    for service_name, service_data in services.items():
+        if 'image' in service_data:
+            print(f"No dev service found, using image from '{service_name}' service")
+            return service_data['image']
+    
+    return None
+
+def extract_base_image_from_dockerfile_with_selection(dockerfile_path, target_stage=None, force_stage_selection=False):
+    """
+    Enhanced version that allows forcing stage selection even for single-stage builds.
+    """
+    stages = parse_dockerfile_stages(dockerfile_path)
+    
+    if not stages:
+        print(f"No suitable FROM statements found in {dockerfile_path}")
+        return None
+    
+    # If force_stage_selection is enabled, always prompt regardless of stage count
+    if force_stage_selection:
+        return prompt_user_for_stage_selection(stages)
+    
+    # If only one stage, use it (unless forcing selection)
+    if len(stages) == 1:
+        stage = stages[0]
+        print(f"Found single stage: {stage['base_image']}")
+        if stage['stage_name']:
+            print(f"Stage name: {stage['stage_name']}")
+        return stage['base_image']
+    
+    # If a specific target stage was specified in compose.yaml, use that
+    if target_stage:
+        for stage in stages:
+            if stage['stage_name'] == target_stage:
+                print(f"Using specified target stage '{target_stage}': {stage['base_image']}")
+                return stage['base_image']
+        
+        print(f"WARNING: Target stage '{target_stage}' not found in Dockerfile")
+        print("Available stages:")
+        for stage in stages:
+            if stage['stage_name']:
+                print(f"  - {stage['stage_name']}")
+        print("Falling back to user selection...")
+    
+    # Multiple stages found - prompt user for selection
+    return prompt_user_for_stage_selection(stages)
 
 def setup_clangd_lsp(container_name, neovim_config_dir="/root/.config/nvim", project_root_dir="/workdir"):
     """
@@ -576,4 +875,3 @@ def verify_lsp_setup(container_name, neovim_config_dir="/root/.config/nvim", pro
     print("  - Code completion: should show suggestions as you type")
     
     return True
-

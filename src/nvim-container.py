@@ -200,7 +200,7 @@ def extract_appimage_if_needed(appimage_path, extract_base_dir="/storage/kyle.me
         return None
 
 
-def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_config, extract_base_dir="/storage/kyle.meyer/releases", use_dev_image=True):
+def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_config, extract_base_dir="/storage/kyle.meyer/releases", use_dev_image=True, force_stage_selection=False):
     """Modify the compose file to include Neovim-related mounts and optionally use dev image."""
     with open(compose_file_path, 'r') as file:
         compose_data = yaml.safe_load(file)
@@ -216,7 +216,15 @@ def modify_compose_for_nvim_mounts(compose_file_path, appimage_path, nvchad_conf
     # Check if we should create/use a dev image for nvim service
     if use_dev_image:
         project_root = os.path.dirname(os.path.abspath(compose_file_path))
-        dev_image_name = ensure_dev_image(project_root, compose_file_path)
+        
+        # Import the enhanced version with stage selection
+        from setup_lsp import ensure_dev_image_with_stage_selection
+        
+        dev_image_name = ensure_dev_image_with_stage_selection(
+            project_root, 
+            compose_file_path, 
+            force_stage_selection=force_stage_selection
+        )
         
         if dev_image_name:
             print(f"🚀 Using optimized dev image: {dev_image_name}")
@@ -398,6 +406,9 @@ def main():
     parser.add_argument("--cleanup-all-dev-images", action="store_true", help="Clean up all development images")
     parser.add_argument("--list-dev-images", action="store_true", help="List all cached development images")
     
+    # NEW: Stage selection options
+    parser.add_argument("--select-stage", action="store_true", help="Force stage selection prompt for multi-stage Dockerfiles")
+    
     args = parser.parse_args()
     
     # Handle cleanup options
@@ -474,7 +485,8 @@ def main():
             args.appimage, 
             args.nvchad_config, 
             args.extract_dir,
-            use_dev_image=use_dev_image
+            use_dev_image=use_dev_image,
+            force_stage_selection=args.select_stage
         )
     
     # Check if container is already running
