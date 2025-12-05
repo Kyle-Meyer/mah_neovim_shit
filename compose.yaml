@@ -1,0 +1,42 @@
+version: '3.8'
+
+services:
+  nvim:
+    image: nvim_general
+    container_name: nvim_dev
+    stdin_open: true
+    tty: true
+    working_dir: /workdirs
+    command: sleep infinity
+    volumes:
+      # Mount current working directory to /workdirs/
+      - .:/workdirs:rw
+      # Mount entire ~/.config for all configs (nvim, git, etc.)
+      - ~/.config:/root/.config:rw
+      # Mount nvim data directories for plugins, state, and cache
+      - ~/.local/share/nvim:/root/.local/share/nvim:rw
+      - ~/.local/state/nvim:/root/.local/state/nvim:rw
+      - ~/.cache/nvim:/root/.cache/nvim:rw
+      # Optional: Mount home directory for dotfiles access
+      - ~/.bashrc:/root/.bashrc:ro
+      - ~/.bash_profile:/root/.bash_profile:ro
+      - ~/.gitconfig:/root/.gitconfig:ro
+    environment:
+      # Set terminal for proper colors and functionality
+      - TERM=xterm-256color
+      # Preserve user info for git commits
+      - GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-$(git config --global user.name)}
+      - GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-$(git config --global user.email)}
+      - GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-$(git config --global user.name)}
+      - GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-$(git config --global user.email)}
+    network_mode: host
+    # Keep container running
+    restart: unless-stopped
+
+# Optional: Add a helper service for running nvim directly
+  nvim-run:
+    extends: nvim
+    container_name: nvim_run
+    profiles: ["run"]
+    command: nvim
+    restart: "no"
