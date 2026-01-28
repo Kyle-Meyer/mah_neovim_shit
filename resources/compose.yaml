@@ -1,0 +1,23 @@
+version: '3.7'
+services:
+   dev:
+      image: localhost/hw_dev_working
+      container_name: hw_dev
+      entrypoint: ["/bin/bash"]
+      tty: true
+      stdin_open: true
+      network_mode: "host"
+      volumes:
+         - ${PWD}:${PWD}
+         - /IECDevTools:/IECDevTools
+         - ~/.ssh:/root/.ssh
+         - ~/.gitconfig:/root/.gitconfig
+         - /storage/:/storage/
+         - /tmp/.X11-unix:/tmp/.X11-unix:rw  
+      environment:
+         - DISPLAY=${DISPLAY}
+      working_dir: ${PWD}
+      devices:
+         - /dev/dri:/dev/dri  
+      security_opt:
+         - label=disable  
